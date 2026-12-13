@@ -1,8 +1,8 @@
 """
 title: Open Terminal Chat Exporter
 author: linbanana
-version: 0.1.0
-description: Copy a file from Open Terminal into the current chat, then remove the Terminal copy after attachment is confirmed.
+version: 0.3.0
+description: Save a file from Open Terminal, link it to the current chat for sharing, and return a display path without a separate download link.
 """
 
 # Project: https://github.com/linbanana/open-terminal-chat-exporter
@@ -25,13 +25,14 @@ class Tools:
         __metadata__: dict = None,
         __chat_id__: str = None,
         __message_id__: str = None,
-        __event_emitter__=None,
     ) -> str:
-        """Attach one Open Terminal file to this chat, then delete its source.
+        """Save one Open Terminal file and link it to this chat, then delete its source.
 
-        The source is deleted only after Open WebUI confirms the saved-chat
-        attachment. After success or partial success with a display_path, call
-        display_file to show the Open WebUI copy.
+        This stores the file and creates a chat-file access link without adding
+        a message attachment card or separate download link. The source is deleted
+        only after Open WebUI confirms both file storage and the chat link. After
+        success or partial success with a display_path, call display_file to show
+        the saved copy.
 
         :param path: Exact absolute path of one file on the selected Open Terminal.
         """
@@ -74,6 +75,9 @@ class Tools:
 
         metadata = dict(__metadata__ or {})
         metadata["chat_id"] = chat_id
+
+        file_id = None
+        chat_link_saved = None
 
         try:
             from open_webui.models.chats import Chats
@@ -124,45 +128,49 @@ class Tools:
                     ensure_ascii=False,
                 )
 
-            attachment = {
-                "type": "file",
-                "id": file_id,
-                "url": file_id,
-                "name": filename,
-                "filename": filename,
-                "content_type": content_type,
-                "size": len(content),
-            }
-            chat_files = await Chats.add_message_files_by_id_and_message_id(
-                chat_id,
-                __message_id__,
-                [attachment],
-            )
-            if not isinstance(chat_files, list) or not any(
-                isinstance(item, dict) and item.get("id") == file_id
-                for item in chat_files
-            ):
-                return json.dumps(
-                    {
-                        "status": "partial_success",
-                        "file_id": file_id,
-                        "message": "The file was uploaded to Open WebUI, but its chat attachment was not confirmed. The Terminal source was not deleted.",
-                    },
-                    ensure_ascii=False,
+            def export_result(status: str, message: str, **extra) -> str:
+                result = {
+                    "status": status,
+                    "file_id": file_id,
+                    "display_path": file_id,
+                    "filename": filename,
+                    "chat_link_saved": chat_link_saved,
+                    "message": message,
+                    **extra,
+                }
+                return json.dumps(result, ensure_ascii=False)
+
+            try:
+                chat_file_records = await Chats.insert_chat_files(
+                    chat_id,
+                    __message_id__,
+                    [file_id],
+                    __user__["id"],
+                )
+            except Exception as error:
+                return export_result(
+                    "partial_success",
+                    f"The file was uploaded, but its chat access link could not be confirmed ({type(error).__name__}). The Terminal source was not deleted; check the original file in Terminal.",
+                    source_deleted=False,
                 )
 
-            event_error = None
-            if __event_emitter__:
-                try:
-                    await __event_emitter__(
-                        {
-                            "type": "chat:message:files",
-                            "data": {"files": chat_files},
-                        }
-                    )
-                except Exception as error:
-                    event_error = type(error).__name__
+            if not isinstance(chat_file_records, list) or not any(
+                (
+                    item.get("file_id")
+                    if isinstance(item, dict)
+                    else getattr(item, "file_id", None)
+                )
+                == file_id
+                for item in chat_file_records
+            ):
+                chat_link_saved = False
+                return export_result(
+                    "partial_success",
+                    "The file was uploaded, but Open WebUI did not confirm its chat access link. The Terminal source was not deleted; check the original file in Terminal.",
+                    source_deleted=False,
+                )
 
+            chat_link_saved = True
             try:
                 delete_result = await get_machine_json(
                     __request__,
@@ -172,16 +180,10 @@ class Tools:
                     method="DELETE",
                 )
             except Exception as error:
-                return json.dumps(
-                    {
-                        "status": "partial_success",
-                        "file_id": file_id,
-                        "display_path": file_id,
-                        "source_deleted": None,
-                        "message": f"The chat attachment was saved, but Terminal deletion could not be verified ({type(error).__name__}). Check the original file in Terminal.",
-                        **({"display_event_error": event_error} if event_error else {}),
-                    },
-                    ensure_ascii=False,
+                return export_result(
+                    "partial_success",
+                    f"The file is saved and linked to this chat, but Terminal deletion could not be verified ({type(error).__name__}). Check the original file in Terminal.",
+                    source_deleted=None,
                 )
 
             if not (
@@ -189,31 +191,31 @@ class Tools:
                 and delete_result.get("type") == "file"
                 and delete_result.get("path") == path
             ):
+                return export_result(
+                    "partial_success",
+                    "The file is saved and linked to this chat, but deletion of the Terminal source was not confirmed. Keep the chat copy and check the original file in Terminal.",
+                    source_deleted=None,
+                )
+
+            return export_result(
+                "success",
+                "The file is saved and linked to this chat. The Open Terminal original was deleted. Call display_file with display_path to show the saved copy.",
+                source_deleted=True,
+            )
+        except Exception as error:
+            if file_id:
                 return json.dumps(
                     {
                         "status": "partial_success",
                         "file_id": file_id,
                         "display_path": file_id,
+                        "filename": filename,
+                        "chat_link_saved": chat_link_saved,
                         "source_deleted": None,
-                        "message": "The chat attachment was saved, but deletion of the Terminal source was not confirmed. Keep the attachment and check the original file in Terminal.",
-                        **({"display_event_error": event_error} if event_error else {}),
+                        "message": f"The file was uploaded, but transfer could not be fully confirmed ({type(error).__name__}). Check the Terminal original before removing it.",
                     },
                     ensure_ascii=False,
                 )
-
-            return json.dumps(
-                {
-                    "status": "success",
-                    "file_id": file_id,
-                    "display_path": file_id,
-                    "filename": filename,
-                    "source_deleted": True,
-                    "message": "The file is attached to this chat and the Open Terminal original was deleted. Call display_file with display_path to show the saved copy.",
-                    **({"display_event_error": event_error} if event_error else {}),
-                },
-                ensure_ascii=False,
-            )
-        except Exception as error:
             return json.dumps(
                 {
                     "status": "error",
